@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    kotlin("android")
 }
 
 // Where the instrumentation tests look for espeak-ng data on the device.
@@ -15,7 +14,7 @@ val deviceEspeakDataPath: String =
 
 android {
     namespace = "dev.ihorshevchuk.piper.engine"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = providers.gradleProperty("piper.ndkVersion").get()
 
     defaultConfig {
@@ -47,9 +46,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     buildTypes {
