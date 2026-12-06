@@ -23,7 +23,9 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Visual Studio 2022: the eSpeak NG version pinned by this engine commit
+    # does not compile with the 2026 compiler (fixed upstream later).
+    runs-on: windows-2022
     defaults:
       run:
         shell: bash
