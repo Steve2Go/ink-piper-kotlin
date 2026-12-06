@@ -1,0 +1,142 @@
+name: Windows engine
+
+# Builds the Piper command-line program for Windows from the pinned
+# third-party/piper1-gpl and publishes it as a release. InkReader on Windows
+# downloads that release and runs it as a separate program.
+#
+# Runs only when started by hand (Actions > Windows engine > Run workflow).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (leave empty to build without publishing)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  # Same runtime version the engine's own build tests against.
+  ORT_VERSION: "1.22.0"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the engine source
+        run: |
+          git submodule update --init third-party/piper1-gpl
+          git -C third-party/piper1-gpl rev-parse HEAD
+
+      # Microsoft's package feed, not the GitHub release the engine's build
+      # would fetch by default.
+      - name: Fetch ONNX Runtime
+        run: |
+          curl -sSfL -o ort.zip "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg"
+          mkdir -p ort-pkg ort/lib ort/include
+          unzip -q ort.zip -d ort-pkg
+          cp ort-pkg/runtimes/win-x64/native/onnxruntime.dll ort-pkg/runtimes/win-x64/native/onnxruntime.lib ort/lib/
+          cp ort-pkg/runtimes/win-x64/native/onnxruntime_providers_shared.dll ort/lib/
+          cp ort-pkg/build/native/include/*.h ort/include/
+          ls -la ort/lib
+
+      - name: Configure
+        working-directory: third-party/piper1-gpl/libpiper
+        run: |
+          ORT_DIR="$(cygpath -m "$GITHUB_WORKSPACE/ort")"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$PWD/install")" \
+            -DONNXRUNTIME_DIR="$ORT_DIR"
+
+      - name: Build
+        working-directory: third-party/piper1-gpl/libpiper
+        run: cmake --build build --config Release
+
+      - name: Install
+        working-directory: third-party/piper1-gpl/libpiper
+        run: |
+          cmake --install build --config Release
+          ls -la install/bin
+
+      # So the program runs on a PC without the Visual C++ runtime installed.
+      - name: Add the Visual C++ runtime
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC" -Recurse -Directory -Filter "Microsoft.VC*.CRT" |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if ($crt) {
+            Copy-Item "$($crt.FullName)\*.dll" "third-party\piper1-gpl\libpiper\install\bin\"
+            Write-Host "Copied runtime from $($crt.FullName)"
+          } else {
+            Write-Host "::warning::Visual C++ runtime folder not found; the program will need it installed"
+          }
+
+      - name: Check it speaks
+        working-directory: third-party/piper1-gpl/libpiper/install/bin
+        timeout-minutes: 5
+        run: |
+          ./piper_exe.exe --version
+          VOICES=https://huggingface.co/IhorShevchuk/piper1-voices-fp16-quantized/resolve/main/en/en_GB
+          mkdir -p "$RUNNER_TEMP/voice"
+          for f in cori/medium/en_GB-cori-medium.onnx cori/medium/en_GB-cori-medium.onnx.json \
+                   semaine/medium/en_GB-semaine-medium.onnx semaine/medium/en_GB-semaine-medium.onnx.json; do
+            curl -sSfL -o "$RUNNER_TEMP/voice/$(basename "$f")" "$VOICES/$f"
+          done
+          V="$(cygpath -m "$RUNNER_TEMP/voice")"
+          echo "Yeh, I will read to you with Ink Reader." | ./piper_exe.exe -m "$V/en_GB-cori-medium.onnx" -f "$V/one.wav"
+          printf '%s\n%s\n' \
+            "{\"text\":\"The first line.\",\"output_file\":\"$V/two.wav\",\"speaker_id\":1}" \
+            "{\"text\":\"And the second, from another speaker.\",\"output_file\":\"$V/three.wav\",\"speaker_id\":3}" \
+            | ./piper_exe.exe -m "$V/en_GB-semaine-medium.onnx" --json-input
+          ls -la "$V"
+          for w in one two three; do
+            size=$(stat -c %s "$V/$w.wav")
+            if [ "$size" -lt 20000 ]; then echo "::error::$w.wav is only $size bytes"; exit 1; fi
+          done
+
+      - name: Package
+        run: |
+          SHA=$(git -C third-party/piper1-gpl rev-parse HEAD)
+          OUT=ink-piper-windows-x64
+          mkdir -p "$OUT/licenses"
+          cp -R third-party/piper1-gpl/libpiper/install/bin/. "$OUT/"
+          cp third-party/piper1-gpl/COPYING "$OUT/licenses/piper-GPL-3.0.txt"
+          cp ort-pkg/LICENSE "$OUT/licenses/onnxruntime-LICENSE.txt"
+          cp ort-pkg/ThirdPartyNotices.txt "$OUT/licenses/onnxruntime-ThirdPartyNotices.txt"
+          {
+            echo "Piper command-line program for Windows (x64), GPL-3.0."
+            echo
+            echo "Built from https://github.com/OHF-Voice/piper1-gpl at $SHA"
+            echo "by https://github.com/${GITHUB_REPOSITORY} at ${GITHUB_SHA}"
+            echo "(.github/workflows/windows-engine.yml), unmodified."
+            echo
+            echo "Includes eSpeak NG (GPL-3.0, built from source by the Piper build),"
+            echo "Open JTalk (BSD) and ONNX Runtime ${ORT_VERSION} (MIT)."
+          } > "$OUT/SOURCE.txt"
+          7z a -tzip -mx=9 "$OUT.zip" "$OUT" > /dev/null
+          ls -la "$OUT" "$OUT.zip"
+          sha256sum "$OUT.zip" | tee "$OUT.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ink-piper-windows-x64
+          path: |
+            ink-piper-windows-x64.zip
+            ink-piper-windows-x64.zip.sha256
+
+      - name: Publish release
+        if: ${{ inputs.tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ inputs.tag }}" ink-piper-windows-x64.zip ink-piper-windows-x64.zip.sha256 \
+            --title "Windows engine ${{ inputs.tag }}" \
+            --notes "Piper command-line program for Windows (x64), built from the pinned piper1-gpl source. See SOURCE.txt inside the zip."
